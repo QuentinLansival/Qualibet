@@ -1,12 +1,38 @@
 import fs from 'fs';
 import path from 'path';
+import pdfParse from 'pdf-parse';
 import fetch from 'node-fetch';
 
-function readDocs() {
+// Charge la liste des documents à partir de data/docs.json
+function readDocsMeta() {
   const dataPath = path.join(process.cwd(), 'data', 'docs.json');
   if (!fs.existsSync(dataPath)) return [];
   const raw = fs.readFileSync(dataPath, 'utf8') || '[]';
   return JSON.parse(raw);
+}
+
+// Charge le texte des PDFs référencés
+async function loadDocsWithText() {
+  const metas = readDocsMeta();
+  const docs = [];
+
+  for (const meta of metas) {
+    try {
+      const pdfPath = path.join(process.cwd(), meta.path);
+      const buffer = fs.readFileSync(pdfPath);
+      const pdfData = await pdfParse(buffer);
+
+      docs.push({
+        id: meta.id,
+        name: meta.name || path.basename(pdfPath),
+        text: pdfData.text || ''
+      });
+    } catch (e) {
+      console.error('Erreur lecture/parse PDF', meta, e);
+    }
+  }
+
+  return docs;
 }
 
 function extractRelevantChunks(question, docs) {
@@ -20,7 +46,7 @@ function extractRelevantChunks(question, docs) {
   for (const doc of docs) {
     if (!doc.text) continue;
     const parts = doc.text.split(/\n\s*\n/);
-    parts.forEach((p, idx) => {
+    parts.forEach((p) => {
       const lower = p.toLowerCase();
       let score = 0;
       for (const k of keywords) {
@@ -29,9 +55,8 @@ function extractRelevantChunks(question, docs) {
       if (score > 0) {
         chunks.push({
           docName: doc.name,
-          page: undefined,
           score,
-          text: p.trim(),
+          text: p.trim()
         });
       }
     });
@@ -51,12 +76,13 @@ export default async function handler(req, res) {
     return res.status(400).json({ error: 'Question manquante' });
   }
 
-  const docs = readDocs();
+  const docs = await loadDocsWithText();
+
   if (docs.length === 0) {
     return res.status(200).json({
       answer:
-        "Aucun document technique n'est disponible pour le moment. Demandez à l'administrateur d'en ajouter.",
-      sources: [],
+        "Aucun document technique n'est disponible pour le moment. Demandez à l'administrateur d'en ajouter dans le dépôt GitHub.",
+      sources: []
     });
   }
 
@@ -66,11 +92,16 @@ export default async function handler(req, res) {
     return res.status(200).json({
       answer:
         "Je ne trouve pas cette information dans les documents techniques disponibles.",
-      sources: [],
+      sources: []
     });
   }
 
-  const contextText = chunks.map((c, idx) => `Extrait ${idx + 1} (${c.docName}) :\n${c.text}`).join('\n\n');
+  const contextText = chunks
+    .map(
+      (c, idx) =>
+        `Extrait ${idx + 1} (${c.docName}) :\n${c.text}`
+    )
+    .join('\n\n');
 
   const systemPrompt = `
 Tu es un assistant spécialisé en qualité du béton et mise en oeuvre sur chantier.
@@ -83,7 +114,6 @@ Réponds en français, de manière claire, structurée, et adaptée à des condu
   const openaiKey = process.env.OPENAI_API_KEY;
 
   if (!openaiKey) {
-    // Pas de clé : renvoyer une réponse simple basée sur le contexte
     const fallbackAnswer =
       "(Mode dégradé – aucune clé OPENAI_API_KEY définie côté serveur)\n\n" +
       "Je peux seulement te montrer les extraits trouvés :\n\n" +
@@ -92,8 +122,8 @@ Réponds en français, de manière claire, structurée, et adaptée à des condu
       answer: fallbackAnswer,
       sources: chunks.map((c) => ({
         docName: c.docName,
-        page: c.page || null,
-      })),
+        page: null
+      }))
     });
   }
 
@@ -101,8 +131,8 @@ Réponds en français, de manière claire, structurée, et adaptée à des condu
     const response = await fetch('https://api.openai.com/v1/chat/completions', {
       method: 'POST',
       headers: {
-        'Authorization': `Bearer ${openaiKey}`,
-        'Content-Type': 'application/json',
+        Authorization: `Bearer ${openaiKey}`,
+        'Content-Type': 'application/json'
       },
       body: JSON.stringify({
         model: 'gpt-4o-mini',
@@ -110,11 +140,11 @@ Réponds en français, de manière claire, structurée, et adaptée à des condu
           { role: 'system', content: systemPrompt },
           {
             role: 'user',
-            content: `Contexte technique :\n\n${contextText}\n\nQuestion : ${question}`,
-          },
+            content: `Contexte technique :\n\n${contextText}\n\nQuestion : ${question}`
+          }
         ],
-        temperature: 0.2,
-      }),
+        temperature: 0.2
+      })
     });
 
     if (!response.ok) {
@@ -122,7 +152,7 @@ Réponds en français, de manière claire, structurée, et adaptée à des condu
       console.error('OpenAI API error', errText);
       return res.status(500).json({
         error: 'Erreur appel OpenAI',
-        details: errText,
+        details: errText
       });
     }
 
@@ -135,13 +165,13 @@ Réponds en français, de manière claire, structurée, et adaptée à des condu
       answer,
       sources: chunks.map((c) => ({
         docName: c.docName,
-        page: c.page || null,
-      })),
+        page: null
+      }))
     });
   } catch (e) {
     console.error('Error calling OpenAI', e);
     return res.status(500).json({
-      error: 'Erreur interne lors de la génération de la réponse.',
+      error: 'Erreur interne lors de la génération de la réponse.'
     });
   }
 }
